@@ -19,7 +19,7 @@ def create_table():
             date TEXT NOT NULL,
             category TEXT NOT NULL,
             description TEXT,
-            amount_paise INTEGER NOT NULL CHECK (amount_paise > 0)
+            amount TEXT NOT NULL
         )
     """)
     conn.commit()
