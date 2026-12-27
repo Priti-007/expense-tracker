@@ -59,7 +59,40 @@ def add_expense():
     conn.close()
     print(f"Saved expense #{cursor.lastrowid}")
 
+def list_expenses():
+    """Show all expenses, oldest date first."""
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT id, date, category, description, amount "
+        "FROM expenses ORDER BY date, id"
+    ).fetchall()
+    conn.close()
+
+    if not rows:
+        print("No expenses yet.")
+        return
+
+    print(f"{'ID':<4}{'Date':<12}{'Category':<15}{'Amount':>12}  Description")
+    for expense_id, expense_date, category, description, amount in rows:
+        print(f"{expense_id:<4}{expense_date:<12}{category:<15}{amount:>12}  {description}")
+
+
+def main():
+    """Show the menu until the user chooses to exit."""
+    create_table()
+    while True:
+        print("\n1. Add expense\n2. List expenses\n0. Exit")
+        choice = input("Choose: ").strip()
+
+        if choice == "1":
+            add_expense()
+        elif choice == "2":
+            list_expenses()
+        elif choice == "0":
+            break
+        else:
+            print("Please choose 1, 2 or 0.")
+
 
 if __name__ == "__main__":
-    create_table()
-    add_expense()
+    main()
