@@ -2,18 +2,18 @@ import hashlib
 import hmac
 import os
 import re
-import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import altair as alt
 import pandas as pd
+import psycopg
 import streamlit as st
-
-from database import get_connection
 
 IST = timezone(timedelta(hours=5, minutes=30))
 PURPLE = "#7C3AED"
+MAX_ATTEMPTS = 5
+LOCK_MINUTES = 15
 
 # Dropdown choices: (unit, how many)
 PERIODS = {
@@ -46,22 +46,39 @@ def set_background():
     )
 
 
-def create_web_tables():
-    """Separate tables for website users and their expenses."""
-    conn = get_connection()
-    conn.execute(
+# ---------- Database ----------
+
+def connect():
+    """Open a connection to Neon. It saves and closes after a 'with' block."""
+    return psycopg.connect(st.secrets["DATABASE_URL"], connect_timeout=15)
+
+
+def run(query, params=()):
+    """Run one SQL command and return any rows."""
+    with connect() as conn:
+        cursor = conn.execute(query, params)
+        return cursor.fetchall() if cursor.description else []
+
+
+@st.cache_resource
+def create_tables():
+    run(
         "CREATE TABLE IF NOT EXISTS web_users ("
-        "username TEXT PRIMARY KEY, salt BLOB NOT NULL, password_hash BLOB NOT NULL)"
+        "username TEXT PRIMARY KEY, salt BYTEA NOT NULL, "
+        "password_hash BYTEA NOT NULL, "
+        "failed_attempts INTEGER NOT NULL DEFAULT 0, "
+        "locked_until TIMESTAMPTZ)"
     )
-    conn.execute(
+    run(
         "CREATE TABLE IF NOT EXISTS web_expenses ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, "
+        "id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "
+        "username TEXT NOT NULL REFERENCES web_users(username), "
         "date TEXT NOT NULL, category TEXT NOT NULL, "
         "description TEXT, amount TEXT NOT NULL)"
     )
-    conn.commit()
-    conn.close()
 
+
+# ---------- Accounts ----------
 
 def hash_password(password, salt):
     """Turn a password into a hash. The password itself is never stored."""
@@ -70,29 +87,48 @@ def hash_password(password, salt):
 
 def create_account(username, password):
     salt = os.urandom(16)
-    conn = get_connection()
     try:
-        conn.execute(
-            "INSERT INTO web_users VALUES (?, ?, ?)",
+        run(
+            "INSERT INTO web_users (username, salt, password_hash) "
+            "VALUES (%s, %s, %s)",
             (username, salt, hash_password(password, salt)),
         )
-        conn.commit()
         return True
-    except sqlite3.IntegrityError:
+    except psycopg.errors.UniqueViolation:
         return False
-    finally:
-        conn.close()
 
 
 def check_login(username, password):
-    conn = get_connection()
-    row = conn.execute(
-        "SELECT salt, password_hash FROM web_users WHERE username = ?", (username,)
-    ).fetchone()
-    conn.close()
-    return row is not None and hmac.compare_digest(
-        hash_password(password, row[0]), row[1]
-    )
+    """Return 'ok', 'wrong' or 'locked'."""
+    with connect() as conn:
+        # FOR UPDATE makes simultaneous guesses wait for each other
+        row = conn.execute(
+            "SELECT salt, password_hash, failed_attempts, locked_until "
+            "FROM web_users WHERE username = %s FOR UPDATE",
+            (username,),
+        ).fetchone()
+        if row is None:
+            return "wrong"
+
+        salt, saved_hash, failed, locked_until = row
+        now = datetime.now(timezone.utc)
+        if locked_until and locked_until > now:
+            return "locked"
+
+        if hmac.compare_digest(hash_password(password, salt), saved_hash):
+            result, failed, locked_until = "ok", 0, None
+        else:
+            result, failed, locked_until = "wrong", failed + 1, None
+            if failed >= MAX_ATTEMPTS:
+                result, failed = "locked", 0
+                locked_until = now + timedelta(minutes=LOCK_MINUTES)
+
+        conn.execute(
+            "UPDATE web_users SET failed_attempts = %s, locked_until = %s "
+            "WHERE username = %s",
+            (failed, locked_until, username),
+        )
+        return result
 
 
 def login_page():
@@ -103,10 +139,16 @@ def login_page():
             name = st.text_input("Username", key="login_name").strip().lower()
             password = st.text_input("Password", type="password", key="login_pass")
             if st.form_submit_button("Log in"):
-                if check_login(name, password):
+                result = check_login(name, password)
+                if result == "ok":
                     st.session_state.user = name
                     st.rerun()
-                st.error("Wrong username or password.")
+                elif result == "locked":
+                    st.error(
+                        f"Too many wrong attempts. Wait {LOCK_MINUTES} minutes."
+                    )
+                else:
+                    st.error("Wrong username or password.")
 
     with sign_up:
         with st.form("signup"):
@@ -121,6 +163,19 @@ def login_page():
                     st.error("That username is already taken.")
 
 
+# ---------- Expenses ----------
+
+def input_error(category, amount):
+    """Return an error message, or None if the input is fine."""
+    if not category:
+        return "Category cannot be empty."
+    if not re.fullmatch(r"[0-9]+(\.[0-9]{1,2})?", amount) or not (
+        0 < Decimal(amount) <= 10_000_000
+    ):
+        return "Enter an amount like 120 or 120.50, above 0."
+    return None
+
+
 def add_expense_form(username, today):
     with st.expander("➕ Add expense"):
         with st.form("add", clear_on_submit=True):
@@ -131,35 +186,97 @@ def add_expense_form(username, today):
             if not st.form_submit_button("Save"):
                 return
 
-        if not category:
-            st.error("Category cannot be empty.")
-        elif not re.fullmatch(r"[0-9]+(\.[0-9]{1,2})?", amount) or not (
-            0 < Decimal(amount) <= 10_000_000
-        ):
-            st.error("Enter an amount like 120 or 120.50, above 0.")
+        error = input_error(category, amount)
+        if error:
+            st.error(error)
         else:
-            conn = get_connection()
-            conn.execute(
+            run(
                 "INSERT INTO web_expenses "
                 "(username, date, category, description, amount) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "VALUES (%s, %s, %s, %s, %s)",
                 (username, day.isoformat(), category, description, amount),
             )
-            conn.commit()
-            conn.close()
             st.success("Expense saved.")
 
 
-def load_expenses(username):
-    """Read only this user's expenses."""
-    conn = get_connection()
-    rows = conn.execute(
-        "SELECT date, category, description, amount FROM web_expenses "
-        "WHERE username = ? ORDER BY date, id",
+def load_records(username):
+    """Read only this user's expenses, including their IDs."""
+    return run(
+        "SELECT id, date, category, description, amount FROM web_expenses "
+        "WHERE username = %s ORDER BY date, id",
         (username,),
-    ).fetchall()
-    conn.close()
-    return rows
+    )
+
+
+def finish(message):
+    """Show a message after reloading the page with fresh data."""
+    st.session_state.notice = message
+    st.session_state.pop("edit_pick", None)
+    st.rerun()
+
+
+def edit_delete_form(username, records, today):
+    with st.expander("✏️ Edit or delete expense"):
+        if not records:
+            st.write("No expenses yet.")
+            return
+
+        by_id = {row[0]: row for row in records}
+        picked = st.selectbox(
+            "Choose an expense",
+            list(reversed(by_id)),
+            index=None,
+            format_func=lambda i: f"{by_id[i][1]} | {by_id[i][2]} | "
+            f"₹{by_id[i][4]} | {by_id[i][3]}",
+            key="edit_pick",
+        )
+        if picked is None:
+            return
+
+        _, old_date, old_category, old_description, old_amount = by_id[picked]
+        with st.form(f"edit_{picked}"):
+            day = st.date_input(
+                "Date",
+                value=date.fromisoformat(old_date),
+                max_value=today,
+                key=f"date_{picked}",
+            )
+            category = st.text_input(
+                "Category", value=old_category, key=f"cat_{picked}"
+            ).strip().title()
+            description = st.text_input(
+                "Description", value=old_description, key=f"desc_{picked}"
+            ).strip()
+            amount = st.text_input(
+                "Amount in rupees", value=old_amount, key=f"amt_{picked}"
+            ).strip()
+            save = st.form_submit_button("Save changes")
+            sure = st.checkbox("Yes, delete this expense", key=f"sure_{picked}")
+            delete = st.form_submit_button("Delete")
+
+        # "AND username" stops anyone changing another user's expense
+        if save:
+            error = input_error(category, amount)
+            if error:
+                st.error(error)
+            else:
+                run(
+                    "UPDATE web_expenses SET date = %s, category = %s, "
+                    "description = %s, amount = %s "
+                    "WHERE id = %s AND username = %s",
+                    (day.isoformat(), category, description, amount,
+                     picked, username),
+                )
+                finish("Expense updated.")
+        elif delete:
+            if not sure:
+                st.warning("Tick the box first, then press Delete.")
+            else:
+                run(
+                    "DELETE FROM web_expenses WHERE id = %s AND username = %s",
+                    (picked, username),
+                )
+                finish("Expense deleted.")
 
 
 def category_totals(rows, start, end):
@@ -169,6 +286,8 @@ def category_totals(rows, start, end):
             totals[category] = totals.get(category, Decimal(0)) + Decimal(amount)
     return totals
 
+
+# ---------- Charts, table and message ----------
 
 def month_start(today, back):
     """First day of the month that is `back` months before this one."""
@@ -282,8 +401,13 @@ def dashboard(username):
         st.session_state.clear()
         st.rerun()
 
+    if "notice" in st.session_state:
+        st.success(st.session_state.pop("notice"))
+
     add_expense_form(username, today)
-    rows = load_expenses(username)
+    records = load_records(username)
+    edit_delete_form(username, records, today)
+    rows = [record[1:] for record in records]
 
     st.subheader("Weekly message")
     weekly_message(rows, today)
@@ -318,7 +442,7 @@ def dashboard(username):
 st.set_page_config(page_title="Expense Dashboard", page_icon="💰")
 set_background()
 st.title("Expense Dashboard")
-create_web_tables()
+create_tables()
 
 if "user" in st.session_state:
     dashboard(st.session_state.user)
