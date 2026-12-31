@@ -1,19 +1,35 @@
 # Expense Tracker
 
-A personal expense tracker built by hand in Python, with a terminal app and a REST API, storing data in SQLite.
+A personal expense tracker built in Python with SQLite: a terminal app, a REST API and a web dashboard.
+
+**Live demo:** https://expense-tracker-priti.streamlit.app/
+
+## Screenshots
+
+### Add an expense
+![Add expense](screenshots/Add%20Expense.png)
+
+### Spending by category
+![Category chart](screenshots/Category%20Chart.png)
+
+### Spending over time
+![Periodic expense chart](screenshots/Periodic%20Expense%20Chart.png)
+
+### Monthly expense table
+![Monthly expense table](screenshots/Total%20Expense%20of%20a%20month%20table.png)
 
 ## Features
 
-- Add, list, edit and delete expenses
-- Terminal menu and web API using the same database
-- Input checks for dates and amounts
-- Terminal app asks for confirmation before deleting
+- Terminal app and REST API: add, list, edit and delete expenses
+- Web dashboard with user accounts, so each user sees only their own expenses
+- Daily totals, category line chart and spending over time
+- Weekly comparison message
+- Expense table by date or by month and year
+- Light and dark mode
 
 ## Tech Stack
 
-- Python 3.13
-- SQLite
-- FastAPI and Uvicorn
+Python 3.13, SQLite, FastAPI, Uvicorn, Streamlit, Altair, pandas
 
 ## Setup (Windows PowerShell)
 
@@ -27,40 +43,13 @@ python -m pip install -r requirements.txt
 
 ## Run
 
-Terminal app:
-
-```powershell
-python tracker.py
-```
-
-API:
-
-```powershell
-python -m uvicorn api:app --reload
-```
-
-Then open http://127.0.0.1:8000/docs
-
-## API Endpoints
-
-| Method | Path | Action |
-|---|---|---|
-| GET | `/expenses` | List expenses |
-| POST | `/expenses` | Add an expense |
-| PUT | `/expenses/{expense_id}` | Edit an expense |
-| DELETE | `/expenses/{expense_id}` | Delete an expense |
-
-## Project Structure
-
-| File | Purpose |
+| Part | Command |
 |---|---|
-| `database.py` | Creates and connects to the database |
-| `tracker.py` | Terminal app |
-| `api.py` | Web API |
-| `requirements.txt` | Packages needed for the API |
+| Terminal app | `python tracker.py` |
+| API (docs at `/docs`) | `python -m uvicorn api:app --reload` |
+| Dashboard | `python -m streamlit run dashboard.py` |
 
-## Roadmap
+## Notes
 
-- [x] Phase 1: Terminal app with SQLite
-- [x] Phase 2: Web API with FastAPI
-- [ ] Phase 3: Streamlit charts and deployment
+- The dashboard stores its data separately from the terminal app and API.
+- The live demo is for trying out the app. Its data can be erased when the app restarts.
